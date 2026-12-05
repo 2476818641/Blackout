@@ -1,5 +1,9 @@
 # Blackout - 分布式网络压力测试
 
+> **⚠️ 这是 `tls` 分支，不是 `main`。** 本分支的 Controller 强制 TLS 并校验 Worker
+> 证书，而 `blackout-lw`（Rust）只支持明文 HTTP，**lw 节点无法连接本分支的 Controller**。
+> 含 lw 节点的生产部署请使用 `main`（v1.4.1）；本分支面向纯 TLS 部署模型。
+
 ## 架构
 
 ```mermaid

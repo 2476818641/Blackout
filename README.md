@@ -1,5 +1,11 @@
 # Blackout - Distributed Network Stress Testing
 
+> **⚠️ This is the `tls` branch, not `main`.** The controller here requires TLS and
+> verifies worker certificates. `blackout-lw` (Rust) only speaks plaintext HTTP, so
+> **lw nodes cannot connect to this branch's controller**. Use `main` (v1.4.1) for
+> production deployments that include lw nodes; this branch is for the TLS-only
+> deployment model.
+
 ## Architecture
 
 ```mermaid
