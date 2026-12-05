@@ -63,17 +63,17 @@ func main() {
 		log.Printf("  Update proxy: %s", ghProxy)
 	}
 
-	scheme := "http"
-	if tlsEnabled() {
-		scheme = "https"
+	tlsConfig, err := controller.LoadTLSConfig()
+	if err != nil {
+		log.Fatalf("Controller TLS configuration: %v", err)
 	}
-	log.Printf("  Dashboard (local):  %s://localhost%s", scheme, http)
+	log.Printf("  Dashboard (local):  https://localhost%s", http)
 
 	// 异步探测公网 IP（iplark.com 优先）：不影响启动速度，
 	// 有公网地址时额外输出公网入口供远端起 Dashboard / 连 Worker
 	go func() {
 		if ip := getPublicIP(); ip != "" {
-			log.Printf("  Dashboard (public): %s://%s%s", scheme, ip, http)
+			log.Printf("  Dashboard (public): https://%s%s", ip, http)
 			log.Printf("  gRPC (public):      %s:%s", ip, strings.TrimPrefix(grpc, ":"))
 		} else {
 			log.Printf("  Dashboard (public): unavailable (public IP lookup failed)")
@@ -83,7 +83,7 @@ func main() {
 	ensureSteamKey()
 
 	// 信号处理：
-	// - SIGHUP：清空证书缓存 → 下次 TLS 握手自动加载新证书。
+	// - SIGHUP：验证并替换证书，供后续 TLS 握手使用。
 	//   配套 acme.sh --reloadcmd "kill -HUP <pid>" / systemctl reload
 	//   实现证书热更新（HTTP + gRPC 都生效，服务不中断）。
 	// - SIGINT/SIGTERM：正常退出。
@@ -93,8 +93,11 @@ func main() {
 		for s := range sigChan {
 			switch s {
 			case syscall.SIGHUP:
-				log.Printf("SIGHUP received, reloading TLS certificate")
-				controller.ReloadTLS()
+				if err := controller.ReloadTLS(); err != nil {
+					log.Printf("TLS reload failed, retaining previous certificate: %v", err)
+				} else {
+					log.Printf("Controller TLS certificate reloaded")
+				}
 			case syscall.SIGINT, syscall.SIGTERM:
 				log.Printf("Signal %v received, shutting down", s)
 				os.Exit(0)
@@ -103,7 +106,7 @@ func main() {
 	}()
 
 	ctrl := controller.New(grpc, http, controller.BuildInfo{Version: buildVersion, GitRepo: gitRepo, GhProxy: ghProxy})
-	if err := ctrl.Start(); err != nil {
+	if err := ctrl.Start(tlsConfig); err != nil {
 		log.Fatalf("Fatal: %v", err)
 	}
 }
@@ -175,13 +178,6 @@ func normalizeAddr(addr string) string {
 		return addr
 	}
 	return ":" + addr
-}
-
-// tlsEnabled 判断 data/cert/ 下是否已存在证书（决定 Dashboard 用 http 还是 https）
-func tlsEnabled() bool {
-	_, certErr := os.Stat("data/cert/server.crt")
-	_, keyErr := os.Stat("data/cert/server.key")
-	return certErr == nil && keyErr == nil
 }
 
 // getPublicIP 通过 iplark.com 获取公网 IP（失败时回退到其他服务）。

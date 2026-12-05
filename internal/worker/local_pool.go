@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -67,7 +66,8 @@ type LocalReflectorPool struct {
 	// ready 为 1 表示 InitialSync 完成，可以使用本地池数据
 	ready int32
 
-	mu sync.RWMutex
+	client *http.Client
+	mu     sync.RWMutex
 }
 
 // NewLocalReflectorPool 创建本地池
@@ -113,6 +113,7 @@ func NewLocalReflectorPool(dbPath, location, ctrlURL, token string) (*LocalRefle
 		workerLocation:  location,
 		controllerURL:   ctrlURL,
 		authToken:       token,
+		client:          &http.Client{Timeout: 30 * time.Second},
 		testConcurrency: 200,
 		testTimeout:     3 * time.Second,
 		maxLatency:      300,
@@ -237,14 +238,7 @@ func (p *LocalReflectorPool) FetchCandidates(game string) ([]Candidate, error) {
 	req, _ := http.NewRequest("GET", url, nil)
 	req.Header.Set("Authorization", "Bearer "+p.authToken)
 
-	// 允许自签证书：Controller 启用 TLS 时使用自签证书
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +258,7 @@ func (p *LocalReflectorPool) FetchCandidates(game string) ([]Candidate, error) {
 		url = fmt.Sprintf("%s/api/reflectors/candidates?game=dns&limit=1000", p.controllerURL)
 		req, _ = http.NewRequest("GET", url, nil)
 		req.Header.Set("Authorization", "Bearer "+p.authToken)
-		resp, err = client.Do(req)
+		resp, err = p.client.Do(req)
 		if err != nil {
 			return nil, err
 		}

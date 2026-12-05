@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -181,6 +183,8 @@ type Ctrl struct {
 	// 快速上线：云存储 URL（worker 二进制直链），Web UI 拼接地址+token 生成部署命令
 	deployFile       string
 	deployStorageURL string
+	deployDomain     string
+	deployDomainFile string
 	deployMu         sync.RWMutex
 	// 公网 IP 缓存：快速上线自动探测，TTL 1 小时，避免每次请求都打外部 API
 	publicIP      string
@@ -306,6 +310,8 @@ func New(grpcAddr, httpAddr string, build BuildInfo) *Ctrl {
 		}
 	}
 
+	deployDomainBytes, _ := os.ReadFile("data/deploy_domain.txt")
+	deployDomain := strings.TrimSpace(string(deployDomainBytes))
 	deployStorageURL := ""
 	if deployBytes, err := os.ReadFile("data/deploy_storage_url.txt"); err == nil {
 		deployStorageURL = strings.TrimSpace(string(deployBytes))
@@ -394,6 +400,8 @@ func New(grpcAddr, httpAddr string, build BuildInfo) *Ctrl {
 		workerTokenFiles:    make(map[string]string),
 		deployFile:          "data/deploy_storage_url.txt",
 		deployStorageURL:    deployStorageURL,
+		deployDomain:        deployDomain,
+		deployDomainFile:    "data/deploy_domain.txt",
 		updateFile:          "data/deploy_update.json",
 		updateVersion:       updateVersion,
 		updateURL:           updateURL,
@@ -480,23 +488,16 @@ func (c *Ctrl) guardHandler() http.HandlerFunc {
 	}
 }
 
-func (c *Ctrl) Start() error {
+func (c *Ctrl) Start(tlsConfig *tls.Config) error {
+	if tlsConfig == nil || tlsConfig.GetCertificate == nil {
+		return fmt.Errorf("controller TLS configuration is required")
+	}
 	lis, err := net.Listen("tcp", c.grpcAddr)
 	if err != nil {
 		return fmt.Errorf("gRPC listen: %w", err)
 	}
 
-	// 尝试加载 TLS 配置
-	tlsConfig := LoadTLSConfig()
-	var srv *grpc.Server
-	if tlsConfig != nil {
-		creds := grpc.Creds(NewTLSCredentials(tlsConfig))
-		srv = grpc.NewServer(creds)
-		log.Printf("[grpc] TLS enabled")
-	} else {
-		srv = grpc.NewServer()
-		log.Printf("[grpc] TLS disabled (insecure mode)")
-	}
+	srv := grpc.NewServer(grpc.Creds(NewTLSCredentials(tlsConfig)))
 
 	pb.RegisterNodeServiceServer(srv, c)
 	reflection.Register(srv)
@@ -524,25 +525,13 @@ func (c *Ctrl) Start() error {
 	mux := c.routes()
 
 	log.Printf("HTTP server listening on %s", c.httpAddr)
-	if tlsConfig != nil {
-		// TLS 模式下仍接受明文请求并 301 重定向到 https：
-		// 用户误用 http:// 访问或扫描器探测时不再触发 TLS 握手失败日志刷屏。
-		// 重定向 handler 基于 r.TLS 判断（明文连接 r.TLS == nil）。
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.TLS == nil {
-				host := r.Host
-				if host == "" {
-					host = r.URL.Host
-				}
-				target := "https://" + host + r.URL.RequestURI()
-				http.Redirect(w, r, target, http.StatusMovedPermanently)
-				return
-			}
-			corsMiddleware(mux).ServeHTTP(w, r)
-		})
-		return serveAutoTLS(c.httpAddr, tlsConfig, securityHeaders(handler))
+	server := &http.Server{
+		Addr:              c.httpAddr,
+		Handler:           securityHeaders(corsMiddleware(mux)),
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
-	return http.ListenAndServe(c.httpAddr, securityHeaders(corsMiddleware(mux)))
+	return server.ListenAndServeTLS("", "")
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -2154,12 +2143,14 @@ func (c *Ctrl) handleDeployConfig(w http.ResponseWriter, r *http.Request) {
 	case "GET":
 		c.deployMu.RLock()
 		url := c.deployStorageURL
+		domain := c.deployDomain
 		c.deployMu.RUnlock()
-		writeJSON(w, map[string]interface{}{"storage_url": url})
+		writeJSON(w, map[string]interface{}{"storage_url": url, "domain": domain})
 
 	case "PUT", "POST":
 		var body struct {
 			StorageURL string `json:"storage_url"`
+			Domain     string `json:"domain"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, `{"error":"invalid json"}`, 400)
@@ -2171,30 +2162,90 @@ func (c *Ctrl) handleDeployConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		c.deployMu.Lock()
-		c.deployStorageURL = url
-		c.deployMu.Unlock()
-
+		domain := strings.TrimSpace(body.Domain)
+		if domain != "" {
+			if err := c.validateDeployDomain(r.Context(), domain); err != nil {
+				writeJSON(w, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		// 先写主字段（storage URL）再写 domain：任一写入失败都不会留下
+		// "domain 已更新但 storage 还是旧值" 的半更新状态。
 		if err := os.WriteFile(c.deployFile, []byte(url), 0644); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		log.Printf("[deploy] storage URL updated: %s", url)
+		if err := os.WriteFile(c.deployDomainFile, []byte(domain), 0600); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		c.deployMu.Lock()
+		c.deployStorageURL = url
+		c.deployDomain = domain
+		c.deployMu.Unlock()
+		log.Printf("[deploy] storage URL updated: %s, domain: %s", url, domain)
 		c.auditAction(r, "deploy_config", url)
-		writeJSON(w, map[string]interface{}{"ok": true, "storage_url": url})
+		writeJSON(w, map[string]interface{}{"ok": true, "storage_url": url, "domain": domain})
 
 	default:
 		http.Error(w, `{"error":"method not allowed"}`, 405)
 	}
 }
 
+// validateDeployDomain requires every resolved address to match the controller's public IP.
+func (c *Ctrl) validateDeployDomain(ctx context.Context, domain string) error {
+	if len(domain) > 253 || strings.HasSuffix(domain, ".") || net.ParseIP(domain) != nil || !validDeployDomain(domain) {
+		return fmt.Errorf("invalid domain: provide a DNS hostname without port or scheme")
+	}
+	publicIP := net.ParseIP(c.getPublicIP())
+	if publicIP == nil {
+		return fmt.Errorf("controller public IP unavailable; cannot verify domain")
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, domain)
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("domain DNS lookup failed: %v", err)
+	}
+	return matchDeployIPs(ips, publicIP)
+}
+
+func matchDeployIPs(ips []net.IPAddr, publicIP net.IP) error {
+	if len(ips) == 0 || publicIP == nil {
+		return fmt.Errorf("domain or controller public IP unavailable")
+	}
+	for _, ip := range ips {
+		if !ip.IP.Equal(publicIP) {
+			return fmt.Errorf("domain must resolve only to controller public IP %s", publicIP)
+		}
+	}
+	return nil
+}
+
+func validDeployDomain(domain string) bool {
+	if !strings.Contains(domain, ".") {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // handleDeployCommand GET /api/deploy/command?proxy=1&install=1&daemon=1
 // 全自动拼接：公网 IP 自动探测 + gRPC/HTTP 端口从监听地址推导 + token 从
-// data/auth/worker.token 读取（New 时 loadOrGenerate）。可选覆盖：
-// addr（手动指定 controller 地址）、grpc_port、http_port。
+// data/auth/worker.token 读取（New 时 loadOrGenerate）。可选覆盖 grpc_port、http_port。
 func (c *Ctrl) handleDeployCommand(w http.ResponseWriter, r *http.Request) {
 	c.deployMu.RLock()
 	storageURL := c.deployStorageURL
+	domain := c.deployDomain
 	c.deployMu.RUnlock()
 
 	if storageURL == "" {
@@ -2240,19 +2291,14 @@ func (c *Ctrl) handleDeployCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// addr：手动指定优先；否则自动探测公网 IP 拼接 gRPC 端口。
-	// 探测失败时回退 localhost（Worker 与 Controller 同机部署仍可用）。
-	addr := strings.TrimSpace(r.URL.Query().Get("addr"))
-	if addr != "" {
-		host, portStr, err := net.SplitHostPort(addr)
-		if err != nil || host == "" {
-			writeJSON(w, map[string]interface{}{"error": "invalid addr, must be host:port"})
+	// 已配置域名优先；否则使用探测到的公网 IP。
+	addr := ""
+	if domain != "" {
+		if err := c.validateDeployDomain(r.Context(), domain); err != nil {
+			writeJSON(w, map[string]string{"error": err.Error()})
 			return
 		}
-		if n, err := strconv.Atoi(portStr); err != nil || n < 1 || n > 65535 {
-			writeJSON(w, map[string]interface{}{"error": "invalid addr port"})
-			return
-		}
+		addr = net.JoinHostPort(domain, grpcPort)
 	} else {
 		if pub := c.getPublicIP(); pub != "" {
 			addr = net.JoinHostPort(pub, grpcPort)
@@ -2603,20 +2649,30 @@ func (c *Ctrl) handleDNSAmpDomains(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
-}
+var upgrader = websocket.Upgrader{}
 
 func (c *Ctrl) handleWS(w http.ResponseWriter, r *http.Request) {
-	token := r.URL.Query().Get("token")
-	if token != c.adminToken && token != c.workerToken {
-		http.Error(w, "unauthorized", 401)
+	if r.URL.RawQuery != "" {
+		http.Error(w, "WebSocket query parameters are not accepted", http.StatusBadRequest)
 		return
 	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("WS upgrade: %v", err)
+		return
+	}
+
+	// Authenticate before registering the connection or sending any state.
+	conn.SetReadLimit(1024)
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		conn.Close()
+		return
+	}
+	kind, token, err := conn.ReadMessage()
+	if err != nil || kind != websocket.TextMessage || c.adminToken == "" || subtle.ConstantTimeCompare(token, []byte(c.adminToken)) != 1 {
+		conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "authentication required"), time.Now().Add(time.Second))
+		conn.Close()
 		return
 	}
 

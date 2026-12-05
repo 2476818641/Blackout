@@ -2,7 +2,6 @@ package worker
 
 import (
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -74,14 +73,6 @@ func saveLocalVersion(version string) error {
 	return os.WriteFile(updateVersionFile, []byte(version), 0644)
 }
 
-// updateClient 允许自签证书（Controller 启用 TLS 时用自签证书）
-var updateClient = &http.Client{
-	Timeout: 30 * time.Second,
-	Transport: &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	},
-}
-
 // fetchTargetVersion 从 Controller 拉取目标版本与下载 URL。
 // 携带 worker_id：Controller 未配置自定义 URL 时，按 Worker 平台
 // （Linux/Windows）返回对应的 GitHub Release 二进制地址，并附带该 asset
@@ -100,7 +91,7 @@ func (w *Worker) fetchTargetVersion() (version, url, sha256 string, requireSHA25
 	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
-	resp, err := updateClient.Do(req)
+	resp, err := w.ctrlHTTPClient.Do(req)
 	if err != nil {
 		return "", "", "", false, err
 	}
@@ -265,7 +256,7 @@ func (w *Worker) preUpdateShutdown() {
 
 // downloadBinary 下载新二进制到指定路径。
 func (w *Worker) downloadBinary(url, path string) error {
-	resp, err := updateClient.Get(url)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Get(url)
 	if err != nil {
 		return err
 	}

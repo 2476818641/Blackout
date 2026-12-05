@@ -2,7 +2,10 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,18 +30,6 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 )
-
-// ctrlHTTPClient 用于所有向 controller 发起的 HTTP 请求（reflector 列表、
-// proxy、DNS amp 域名）。必须带超时：这些请求部分处于攻击派发的同步路径上，
-// 若 controller 的 HTTP 端点挂起而使用无超时的默认 client，Worker 会永久阻塞。
-// TLS 模式必须跳过证书校验：Controller 默认使用自签证书，
-// 默认校验会失败导致全部 HTTP 轮询不可用（与 gRPC 侧 InsecureSkipVerify 一致）。
-var ctrlHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	},
-}
 
 type Worker struct {
 	id         string
@@ -71,7 +62,12 @@ type Worker struct {
 	lastHeartbeatLatency int64
 	statsIntervalMs      int32
 	// useTLS 为 true 表示 gRPC 连接使用了 TLS，HTTP 轮询也使用 https://。
-	useTLS bool
+	useTLS         bool
+	allowPlaintext bool
+	controllerTLS  *tls.Config
+	controllerCA   string
+	controllerPin  string
+	ctrlHTTPClient *http.Client
 	// degraded 为 1 表示因心跳失败正处于熔断降级状态。
 	// 此期间 autoTuneThreads 不得改动全局带宽限速器，避免覆盖熔断降级设置。
 	degraded int32
@@ -137,6 +133,8 @@ func New(id, controllerAddr, authToken, proxySource string, maxBWMbps int) *Work
 		reflectorVersions:  make(map[string]string),
 		reflectorLastFetch: make(map[string]time.Time),
 		selfVersion:        computeSelfVersion(),
+		controllerTLS:      &tls.Config{MinVersion: tls.VersionTLS12},
+		ctrlHTTPClient:     &http.Client{Timeout: 10 * time.Second},
 	}
 
 	if maxBWMbps > 0 {
@@ -146,6 +144,111 @@ func New(id, controllerAddr, authToken, proxySource string, maxBWMbps int) *Work
 	}
 
 	return w
+}
+
+// ConfigureTransport uses system roots by default, or an explicitly supplied CA.
+// Plaintext is opt-in and never an automatic fallback from a TLS error.
+func (w *Worker) ConfigureTransport(caFile string, allowPlaintext bool, pins ...string) error {
+	pin := ""
+	if len(pins) > 0 {
+		pin = strings.ToLower(strings.TrimSpace(pins[0]))
+	}
+	if pin != "" {
+		decoded, err := hex.DecodeString(pin)
+		if err != nil || len(decoded) != sha256.Size {
+			return fmt.Errorf("controller-cert-sha256 must be a 64-digit hex string")
+		}
+	}
+	if allowPlaintext && pin != "" {
+		return fmt.Errorf("certificate pin and plaintext cannot be combined")
+	}
+	if caFile != "" && allowPlaintext {
+		return fmt.Errorf("controller-ca and allow-plaintext cannot be combined")
+	}
+	if caFile != "" && pin != "" {
+		return fmt.Errorf("controller-ca and controller-cert-sha256 cannot be combined")
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return err
+		}
+		roots, err := x509.SystemCertPool()
+		if err != nil {
+			return err
+		}
+		if !roots.AppendCertsFromPEM(pem) {
+			return fmt.Errorf("controller-ca contains no valid certificates")
+		}
+		config.RootCAs = roots
+	}
+	if pin != "" {
+		// Validate the address early (gRPC needs host:port), but deliberately do
+		// NOT capture the host here: an environment migration changes
+		// w.controller at runtime, and a captured host would keep verifying the
+		// old controller name (and would race with setReconfigure). The verifier
+		// uses tls.ConnectionState.ServerName, which the gRPC credentials and
+		// http.Transport both set from the address actually dialed.
+		if _, _, err := net.SplitHostPort(w.controller); err != nil {
+			return fmt.Errorf("invalid controller address: %w", err)
+		}
+		config.InsecureSkipVerify = true // Pin verifier below checks certificate, hostname and expiry.
+		config.VerifyConnection = verifyPinnedController(pin)
+	}
+	w.controllerTLS = config
+	w.controllerPin = pin
+	w.controllerCA = caFile
+	w.allowPlaintext = allowPlaintext
+	w.ctrlHTTPClient = &http.Client{Timeout: 10 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: config.Clone()}}
+	return nil
+}
+
+// transportArgs 返回需要写入开机自启配置的传输参数（迁移/安装时复用）。
+func (w *Worker) transportArgs() []string {
+	if w.allowPlaintext {
+		return []string{"-allow-plaintext"}
+	}
+	args := []string{}
+	if w.controllerCA != "" {
+		args = append(args, "-controller-ca", w.controllerCA)
+	}
+	if w.controllerPin != "" {
+		args = append(args, "-controller-cert-sha256", w.controllerPin)
+	}
+	return args
+}
+
+// verifyPinnedController 返回证书固定（pin）模式的 TLS 校验器：
+// 叶证书指纹必须与固定值一致、必须在有效期内，并且必须匹配**实际拨号的**
+// 服务端名称。
+//
+// 服务端名称取自 tls.ConnectionState.ServerName 而不是在配置时捕获——环境迁移
+// 会运行时替换 w.controller，捕获的旧 host 会让迁移后的新控制端永远校验失败，
+// 并且与 setReconfigure 并发读写 w.controller 构成数据竞争。
+// 少数场景 ServerName 为空（如未提供 SNI）时只校验证书指纹与有效期：
+// pin 本身已经唯一绑定该证书。
+func verifyPinnedController(pin string) func(tls.ConnectionState) error {
+	return func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return fmt.Errorf("controller TLS certificate missing")
+		}
+		cert := state.PeerCertificates[0]
+		if state.ServerName != "" {
+			if err := cert.VerifyHostname(state.ServerName); err != nil {
+				return err
+			}
+		}
+		if now := time.Now(); now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+			return fmt.Errorf("controller TLS certificate expired or not yet valid")
+		}
+		sum := sha256.Sum256(cert.Raw)
+		if hex.EncodeToString(sum[:]) != pin {
+			return fmt.Errorf("controller TLS certificate fingerprint mismatch")
+		}
+		return nil
+	}
 }
 
 // SetHTTPPort 设置 Controller 的 HTTP 端口（dashboard/API），
@@ -293,12 +396,16 @@ func saveWorkerConf(c workerConf) error {
 
 // writeAutoStartConfig 写入开机自启配置（systemd unit / Windows 计划任务），
 // 不启动服务。InstallAutoStartHTTP 与迁移 reconfigure 共用。
-func writeAutoStartConfig(controllerAddr, token, httpPort string) error {
+func writeAutoStartConfig(controllerAddr, token, httpPort string, transportArgs ...string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("get executable path: %w", err)
 	}
 	exe, _ = filepath.Abs(exe)
+	transport := ""
+	if len(transportArgs) > 0 {
+		transport = " " + strings.Join(transportArgs, " ")
+	}
 
 	switch runtime.GOOS {
 	case "linux":
@@ -309,13 +416,13 @@ After=network.target
 [Service]
 Type=simple
 User=root
-ExecStart=%s -c %s -token %s -http-port %s
+ExecStart=%s -c %s -token %s -http-port %s%s
 Restart=always
 RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
-`, exe, controllerAddr, token, httpPort)
+`, exe, controllerAddr, token, httpPort, transport)
 
 		// 0600：systemd unit 内含 token，其他用户不应可读
 		if err := os.WriteFile("/etc/systemd/system/blackout-worker.service", []byte(service), 0600); err != nil {
@@ -330,7 +437,7 @@ WantedBy=multi-user.target
 		// 直接 exec.Command 传参：Go 自动做 Windows 命令行转义（含空格路径
 		// 自动加引号、引号嵌套正确编码）。此前用 cmd /c + \" 转义是错的——
 		// cmd.exe 不识别反斜杠转义，/tr 参数被引号配对拆碎，任务创建失败。
-		taskRun := fmt.Sprintf(`"%s" -c %s -token %s -http-port %s`, exe, controllerAddr, token, httpPort)
+		taskRun := fmt.Sprintf(`"%s" -c %s -token %s -http-port %s%s`, exe, controllerAddr, token, httpPort, transport)
 		output, err := exec.Command("schtasks",
 			"/create", "/tn", taskName,
 			"/tr", taskRun,
@@ -346,8 +453,8 @@ WantedBy=multi-user.target
 	}
 }
 
-func InstallAutoStartHTTP(controllerAddr, token, httpPort string) error {
-	if err := writeAutoStartConfig(controllerAddr, token, httpPort); err != nil {
+func InstallAutoStartHTTP(controllerAddr, token, httpPort string, transportArgs ...string) error {
+	if err := writeAutoStartConfig(controllerAddr, token, httpPort, transportArgs...); err != nil {
 		return err
 	}
 
@@ -380,10 +487,13 @@ func InstallAutoStartHTTP(controllerAddr, token, httpPort string) error {
 }
 
 func (w *Worker) Connect() error {
-	// grpc.NewClient 是惰性连接（首次 RPC 时才建连），返回错误只代表参数非法，
-	// 不能依赖它探测服务器是否支持 TLS。因此先主动做一次 TCP+TLS 握手探测，
-	// 再据此选择传输凭证，否则无证书的 Controller 会让 Worker 永远连不上。
-	tlsEnabled := probeControllerTLS(w.controller)
+	// TLS 握手在这里完成证书验证；失败不能自动降级成明文。
+	tlsEnabled := !w.allowPlaintext
+	if tlsEnabled {
+		if err := probeControllerTLS(w.controller, w.controllerTLS); err != nil {
+			return fmt.Errorf("controller TLS verification failed: %w", err)
+		}
+	}
 
 	// keepalive 参数说明：攻击中网卡可能被占满，TCP 保活 ACK 排队会超过 5s。
 	// Time 15s / Timeout 10s：给满载链路留足排队余量，避免误判连接死亡
@@ -398,9 +508,7 @@ func (w *Worker) Connect() error {
 	var err error
 	if tlsEnabled {
 		conn, err = grpc.NewClient(w.controller,
-			grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-				InsecureSkipVerify: true, // 允许自签名证书
-			})),
+			grpc.WithTransportCredentials(credentials.NewTLS(w.controllerTLS.Clone())),
 			keepaliveParams,
 		)
 	} else {
@@ -417,37 +525,29 @@ func (w *Worker) Connect() error {
 	w.client = pb.NewNodeServiceClient(conn)
 	w.useTLS = tlsEnabled
 	if tlsEnabled {
-		log.Printf("[grpc] connected with TLS (probed)")
+		log.Printf("[grpc] controller TLS certificate verified")
 	} else {
-		log.Printf("[grpc] connected without TLS (insecure, probed)")
+		log.Printf("[grpc] connected without TLS (explicitly enabled)")
 	}
 	return nil
 }
 
-// probeControllerTLS 探测控制器 gRPC 端口是否启用 TLS。
-// 建连/握手失败一律视为明文（对明文服务器发起 TLS 握手必然失败），
-// 保证默认无证书部署下 Worker 能正常回退。
-func probeControllerTLS(addr string) bool {
+// probeControllerTLS verifies the controller before creating the lazy gRPC client.
+func probeControllerTLS(addr string, config *tls.Config) error {
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
-		return false
+		return err
 	}
 	defer conn.Close()
-
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		host = addr
+		return err
 	}
-
-	tlsConn := tls.Client(conn, &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         host,
-	})
-	tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := tlsConn.Handshake(); err != nil {
-		return false
-	}
-	return true
+	probe := config.Clone()
+	probe.ServerName = host
+	tlsConn := tls.Client(conn, probe)
+	return tlsConn.Handshake()
 }
 
 func (w *Worker) Run(ctx context.Context) error {
@@ -490,6 +590,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	if w.useLocalPool && w.localPool != nil {
 		if platformSpoofOK {
 			w.localPool.UpdateControllerURL(w.ctrlBaseURL())
+			w.localPool.client = w.ctrlHTTPClient
 			if err := w.localPool.Start(); err != nil {
 				log.Printf("[worker] local pool start failed: %v", err)
 			}
@@ -909,7 +1010,7 @@ func (w *Worker) fetchProxy() {
 
 	if w.proxySource == "controller" {
 		controllerHTTP := w.ctrlBaseURL() + "/api/proxy"
-		resp, httpErr := ctrlHTTPClient.Get(controllerHTTP)
+		resp, httpErr := w.ctrlHTTPClient.Get(controllerHTTP)
 		if httpErr != nil {
 			log.Printf("[proxy] failed to fetch from controller: %v", httpErr)
 			return
@@ -934,7 +1035,7 @@ func (w *Worker) fetchProxy() {
 func (w *Worker) fetchDNSAmp() {
 	url := w.ctrlBaseURL() + "/api/dnsamp"
 
-	resp, err := ctrlHTTPClient.Get(url)
+	resp, err := w.ctrlHTTPClient.Get(url)
 	if err != nil {
 		return
 	}
@@ -1105,7 +1206,7 @@ func (w *Worker) handleReconfigure(newController, newToken string) {
 	}
 
 	// 3. 更新开机自启参数（systemd unit / 计划任务），不重启服务避免双开
-	if err := writeAutoStartConfig(newController, effectiveToken, w.httpPort); err != nil {
+	if err := writeAutoStartConfig(newController, effectiveToken, w.httpPort, w.transportArgs()...); err != nil {
 		log.Printf("[migrate] auto-start config update failed: %v", err)
 	}
 
@@ -1452,7 +1553,7 @@ func (w *Worker) reportCompleteViaHTTP(taskID string, snap attack.AttackSnapshot
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+authToken)
-		resp, err := ctrlHTTPClient.Do(req)
+		resp, err := w.ctrlHTTPClient.Do(req)
 		if err != nil {
 			log.Printf("[worker] http fallback complete error (attempt %d/3): %v", attempt, err)
 			time.Sleep(time.Duration(attempt) * 3 * time.Second)
@@ -1507,7 +1608,7 @@ func (w *Worker) fetchReflectorsInto(targets *[]string, poolID string) {
 		url += "?pool=" + poolID
 	}
 
-	resp, err := ctrlHTTPClient.Get(url)
+	resp, err := w.ctrlHTTPClient.Get(url)
 	if err != nil {
 		log.Printf("[reflector] fetch failed: %v", err)
 		return
@@ -1558,7 +1659,7 @@ func (w *Worker) getReflectorCache(poolID string) []string {
 func (w *Worker) fetchPoolVersion(poolID string) string {
 	versionURL := w.ctrlBaseURL() + "/api/reflectors/version?game=" + poolID
 
-	resp, err := ctrlHTTPClient.Get(versionURL)
+	resp, err := w.ctrlHTTPClient.Get(versionURL)
 	if err != nil {
 		return ""
 	}
@@ -1593,7 +1694,7 @@ func (w *Worker) refreshReflectorCacheLocked(poolID string) {
 	if poolID != "" {
 		allURL += "?pool=" + poolID
 	}
-	resp2, err := ctrlHTTPClient.Get(allURL)
+	resp2, err := w.ctrlHTTPClient.Get(allURL)
 	if err != nil {
 		return
 	}

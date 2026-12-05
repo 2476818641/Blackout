@@ -758,6 +758,9 @@
             <input x-model="deployStorage" :placeholder="t('deploy_storage_ph')" style="flex:1;margin-bottom:0">
             <button class="btn" @click="saveDeploy()" x-text="t('save')" style="flex:0;white-space:nowrap"></button>
           </div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;align-items:center">
+            <input x-model="deployDomain" :placeholder="t('deploy_domain_ph')" style="flex:1;margin-bottom:0" aria-label="Controller domain">
+          </div>
           <div style="display:flex;gap:6px;margin-bottom:8px;align-items:center;font-size:12px">
             <span style="opacity:0.7" x-text="t('deploy_grpc_port')"></span>
             <input x-model="deployGrpcPort" @input="deployGrpcPortInput()" placeholder="auto" style="width:70px;margin-bottom:0">
@@ -1044,7 +1047,7 @@ function app() {
       copy:'Copy', copy_manual:'Copy manually (clipboard blocked):',
       quick_deploy:'Quick Deploy', deploy_storage_ph:'Cloud storage URL (worker binary)', deploy_cmd_empty:'Set storage URL then Save to generate command',
       deploy_proxy:'Fetch L7 proxies (-proxy)', deploy_install:'Install auto-start service (-install)', deploy_daemon:'Run in background (-daemon)',
-      deploy_grpc_port:'gRPC port:', deploy_grpc_port_hint:'(auto, leave empty)',
+      deploy_grpc_port:'gRPC port:', deploy_grpc_port_hint:'(auto, leave empty)', deploy_domain_ph:'Controller domain (optional; DNS must match public IP)',
       update_worker:'Cloud Update Workers', update_version_ph:'version (empty=current build)', update_url_ph:'binary URL (empty=GitHub release)',
       update_push:'Push Update', update_clear:'Clear', update_status_ok:'Update target set. Workers will auto-update within ~60s.',
       update_status_cleared:'Update config cleared.', update_tip:'Empty version follows Controller build tag; empty URL uses GitHub release of that tag (auto platform binary).',
@@ -1138,7 +1141,7 @@ function app() {
       save:'保存', copy:'复制', copy_manual:'剪贴板被阻止，请手动复制:',
       quick_deploy:'快速上线', deploy_storage_ph:'云存储 URL (worker 二进制直链)', deploy_cmd_empty:'先设置存储 URL 并保存以生成命令',
       deploy_proxy:'拉取 L7 代理 (-proxy)', deploy_install:'安装自启动服务 (-install)', deploy_daemon:'后台运行 (-daemon)',
-      deploy_grpc_port:'gRPC 端口:', deploy_grpc_port_hint:'(自动，留空)',
+      deploy_grpc_port:'gRPC 端口:', deploy_grpc_port_hint:'(自动，留空)', deploy_domain_ph:'控制端域名（可选，DNS 必须与公网 IP 一致）',
       update_worker:'云更新 Worker', update_version_ph:'版本号 (留空=当前构建)', update_url_ph:'二进制 URL (留空=GitHub Release)',
       update_push:'下发更新', update_clear:'清除', update_status_ok:'更新目标已设置，所有在线 Worker 约 60s 内自动更新。',
       update_status_cleared:'更新配置已清除。', update_tip:'版本留空跟随 Controller 构建标签；URL 留空使用该标签的 GitHub Release（自动按平台选二进制）。',
@@ -1183,7 +1186,7 @@ function app() {
     selectedNodes:[], nodePickerOpen:false, nodeSearch:'',
     nodePage:1, nodePageSize:20, dashboardStarted:false,
     activeWorkers:0, onlineNodes:0, uptime:0, ws:null,
-    deployStorage:'', deployProxy:false, deployInstall:false, deployDaemon:false, deployCmd:'', deployGrpcPort:'9090', deployTool:'curl',
+    deployStorage:'', deployDomain:'', deployProxy:false, deployInstall:false, deployDaemon:false, deployCmd:'', deployGrpcPort:'9090', deployTool:'curl',
     updateVersion:'', updateURL:'', updateStatus:'', updateCheckResult:null, updateChecking:false, updateApplying:false,
     githubToken:'', updateVersionSel:'',
     form:{ method:'vse', game:'', target:'', duration:60, threads:10, packet_size:1400, rate_limit_pps:0, rate_limit_bps:0, burst_mode:false, mix:false, jitter_ms:0, fallback_to_udp:true, sub_attacks:[], repeat_count:1, repeat_interval:0, priority:0 },
@@ -1303,18 +1306,20 @@ function app() {
 
     connectWS() {
       const token = sessionStorage.getItem('token')||'';
-      const proto = location.protocol==='https:'?'wss:':'ws:';
-      this.ws = new WebSocket(proto+'//'+location.host+'/ws?token='+encodeURIComponent(token));
-      this.ws.onopen = () => {
-        // 重连/首次连接即全量同步：WS 断开期间的任务完成/节点变化
-        // 不会通过推送到达，必须主动拉取，否则 UI 停留在旧状态
-        // （典型：http_flood 已打完但页面一直显示运行中）
-        this.fetchTasks();
-        this.fetchNodes();
+      if (!token || location.protocol !== 'https:') return;
+      const socket = new WebSocket('wss://'+location.host+'/ws');
+      this.ws = socket;
+      let initialized = false;
+      socket.onopen = () => {
+        socket.send(token);
       };
-      this.ws.onmessage = (e) => {
+      socket.onmessage = (e) => {
         const msg = JSON.parse(e.data);
         if (msg.type==='nodes') {
+          if (!initialized) {
+            initialized = true;
+            this.fetchTasks();
+          }
           this.nodes = msg.data||[];
           // 同步剪枝选中节点：被踢/离线的节点不再保留在 selectedNodes，
           // 否则提交任务时 Controller 报 unknown worker 拒绝整单任务
@@ -1323,11 +1328,14 @@ function app() {
         }
         if (msg.type==='task_update'||msg.type==='task_created') this.fetchTasks();
       };
-      this.ws.onclose = () => {
-        // 仅在仍持有当前连接引用时重连，避免旧 socket 关闭后重复建连
-        if (this.ws && this.ws.readyState !== WebSocket.CONNECTING && this.ws.readyState !== WebSocket.OPEN) {
-          setTimeout(() => this.connectWS(), 2000);
+      socket.onclose = (event) => {
+        if (event.code === 1008) {
+          if (this.ws === socket) this.ws = null;
+          return;
         }
+        setTimeout(() => {
+          if (this.ws === socket) this.connectWS();
+        }, 2000);
       };
     },
 
@@ -1706,10 +1714,10 @@ function app() {
     async loadDeploy() {
       this.deployGrpcPort = localStorage.getItem('deployGrpcPort')||'9090';
       try { const r = await fetch('/api/deploy/config',{headers:this.getAuthHeaders()}); const d = await r.json();
-        this.deployStorage = d.storage_url||''; this.buildDeployCmd(); } catch(e) {}
+        this.deployStorage = d.storage_url||''; this.deployDomain = d.domain||''; this.buildDeployCmd(); } catch(e) {}
     },
     async saveDeploy() {
-      const r = await fetch('/api/deploy/config',{method:'PUT',headers:this.getAuthHeaders(),body:JSON.stringify({storage_url:this.deployStorage})});
+      const r = await fetch('/api/deploy/config',{method:'PUT',headers:this.getAuthHeaders(),body:JSON.stringify({storage_url:this.deployStorage,domain:this.deployDomain})});
       const d = await r.json(); if (d.error) { alert(d.error); return; } this.buildDeployCmd();
     },
     deployGrpcPortInput() { localStorage.setItem('deployGrpcPort', this.deployGrpcPort||'9090'); this.buildDeployCmd(); },

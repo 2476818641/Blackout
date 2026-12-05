@@ -2,7 +2,6 @@ package worker
 
 import (
 	"crypto/rand"
-	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -63,13 +62,7 @@ func (w *Worker) probeIPSpoofing() (bool, bool) {
 	claimIP := "10.99.88.77"
 	controllerHost := w.controllerHost()
 
-	// 允许自签证书：Controller 启用 TLS 时使用自签证书
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
+	client := w.ctrlHTTPClient
 
 	// 1. 注册探测请求（Controller 立即返回，不再阻塞等待 UDP）
 	// 注意用 w.assignedID（注册完成后的最终 ID），确保 spoof 标签打到正确节点
@@ -267,8 +260,7 @@ func (w *Worker) queryControllerSpoofCache() (bool, bool) {
 	}
 	req.Header.Set("Authorization", "Bearer "+w.authToken)
 
-	client := &http.Client{Timeout: 5 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	client := w.ctrlHTTPClient
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("[spoof-probe] cache query failed: %v", err)
@@ -315,8 +307,7 @@ func (w *Worker) reportSpoofStatusValue(canSpoof bool, definitive bool) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+w.authToken)
 
-	client := &http.Client{Timeout: 5 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	client := w.ctrlHTTPClient
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("[spoof-probe] status report failed: %v", err)

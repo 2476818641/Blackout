@@ -24,6 +24,9 @@ var (
 	daemon         = flag.Bool("daemon", false, "Run in background (no nohup needed, for non-root servers)")
 	httpPort       = flag.String("http-port", "8080", "Controller HTTP port (dashboard/API, default 8080)")
 	noNetTune      = flag.Bool("no-net-tune", false, "Skip automatic NIC tuning (txqueuelen/ring) at startup")
+	controllerCA   = flag.String("controller-ca", "", "PEM CA certificate for controller TLS (self-signed certificates)")
+	controllerPin  = flag.String("controller-cert-sha256", "", "SHA-256 of controller TLS leaf certificate (quick deploy)")
+	allowPlaintext = flag.Bool("allow-plaintext", false, "Allow unencrypted controller connection (legacy deployments only)")
 )
 
 func main() {
@@ -47,7 +50,20 @@ func main() {
 		if *controllerAddr == "" || *authToken == "" {
 			log.Fatal("--install requires -c and -token")
 		}
-		if err := worker.InstallAutoStartHTTP(*controllerAddr, *authToken, *httpPort); err != nil {
+		if err := worker.New("", *controllerAddr, *authToken, "none", 0).ConfigureTransport(*controllerCA, *allowPlaintext, *controllerPin); err != nil {
+			log.Fatalf("Invalid controller transport: %v", err)
+		}
+		transportArgs := []string{}
+		if *allowPlaintext {
+			transportArgs = append(transportArgs, "-allow-plaintext")
+		}
+		if *controllerCA != "" {
+			transportArgs = append(transportArgs, "-controller-ca", *controllerCA)
+		}
+		if *controllerPin != "" {
+			transportArgs = append(transportArgs, "-controller-cert-sha256", *controllerPin)
+		}
+		if err := worker.InstallAutoStartHTTP(*controllerAddr, *authToken, *httpPort, transportArgs...); err != nil {
 			log.Fatalf("Install failed: %v", err)
 		}
 		fmt.Println("Auto-start installed successfully.")
@@ -143,6 +159,9 @@ func main() {
 
 	w := worker.New(workerID, *controllerAddr, *authToken, proxySource, 0)
 	w.SetHTTPPort(*httpPort)
+	if err := w.ConfigureTransport(*controllerCA, *allowPlaintext, *controllerPin); err != nil {
+		log.Fatalf("Invalid controller transport: %v", err)
+	}
 
 	// 反射器攻击必须伪造源 IP：平台级预判（Windows / 非 root / 编译平台
 	// 不支持）时本地反射器池毫无意义，直接跳过创建（连 SQLite 库都不建）。
